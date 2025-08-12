@@ -1,0 +1,112 @@
+{
+	"name": "taskmake",
+	"displayName": "TaskMake",
+	"description": "Make-like incremental builds for VS Code tasks (with dependencies)",
+	"version": "0.1.0",
+	"publisher": "isopodlabs",
+	"license": "MIT",
+	"icon": "assets/taskmake-icon.svg",
+	"engines": {
+		"vscode": ">=1.80.0"
+	},
+	"categories": [
+		"Other",
+		"Programming Languages"
+	],
+	"keywords": [
+		"tasks",
+		"task runner",
+		"make",
+		"dependencies",
+		"build"
+	],
+	"extensionKind": [
+		"ui"
+	],
+	"main": "./out/extension.js",
+	"activationEvents": [
+		"onStartupFinished",
+		"onTaskType:taskmake"
+	],
+	"files": [
+		"out/**/*.js",
+		"assets/icon.png",
+		"LICENSE.txt"
+	],
+	"contributes": {
+		"taskDefinitions": [
+			{
+				"type": "taskmake",
+				"properties": {
+					"command": {
+						"type": "string",
+						"description": "Command to execute"
+					},
+					"process": {
+						"type": "string",
+						"description": "Process to execute"
+					},
+					"args": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "Command arguments"
+					},
+					"task": {
+						"type": "string",
+						"description": "Task to execute"
+					},
+					"inputs": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "Input file patterns (glob patterns supported)"
+					},
+					"outputs": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "Output file patterns"
+					},
+					"options": {
+						"type": "object",
+						"description": "Execution options",
+						"properties": {
+							"cwd": {
+								"type": "string",
+								"description": "Working directory"
+							},
+							"env": {
+								"type": "object",
+								"description": "Environment variables"
+							}
+						}
+					},
+					"ignoreErrors": {
+						"type": "boolean",
+						"description": "Don't stop on errors"
+					},
+					"dependsOn": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"description": "Tasks this task depends on"
+					}
+				}
+			}
+		]
+	},
+	"scripts": {
+		"vscode:prepublish": "npm run compile",
+		"compile": "tsc -p ./",
+		"watch": "tsc -watch -p ./"
+	},
+	"devDependencies": {
+		"@types/node": "20.x",
+		"@types/vscode": ">=1.80.0"
+	}
+}
