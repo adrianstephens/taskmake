@@ -1,8 +1,11 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import * as os from 'os';
 import * as fs from 'fs';
+import * as crypto from 'crypto';
 import * as child_process from 'child_process';
-import {Glob, GlobFixer, fix, isWild, expandFilePatterns, fileFixer} from './glob';
+import {Glob, patch, isWild, expandGlobs} from './glob';
+import { Makefile, makeWordFunction, getEnvironmentVariables, ParseOptions } from './make/parse';
 
 type runnableTaskDefinition = {
 	process:		string;
@@ -21,7 +24,7 @@ type runnableTaskDefinition = {
 
 export type TaskMakeDefinition = vscode.TaskDefinition
 & (	{
-	command:	string;
+	command:	string | string[];
 	args?:		string[];
 } | {
 	process:	string;
@@ -115,34 +118,53 @@ async function runTaskDirect(definition: runnableTaskDefinition, output: (messag
 			: 'commandLine' in definition	? definition.commandLine
 			: definition.process;
 
-		let args
-			= 'command' in definition		? definition.args?.map(arg => (typeof arg ==='string' ? arg : arg.value))
-			: 'args' in definition			? definition.args
-			: [];
+		const args = (
+			'command' in definition		? definition.args?.map(arg => (typeof arg ==='string' ? arg : arg.value))
+			:  'args' in definition		? definition.args : []) ?? [];
 
-		if (shell && args)
-			args = args.map(i => i.includes(' ') ? `"${i}"` : i);
+		if (shell && process.platform === 'win32' && /[\r\n]/.test(command)) {
+			const file = path.join(os.tmpdir(), `taskmake-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.cmd`);
+			fs.promises.writeFile(file, command, 'utf8').then(() => {
+				const child = child_process.spawn(
+					'cmd.exe', ['/d', '/s', '/c', file, ...args],
+					{
+						cwd,
+						env,
+						windowsHide: true,
+						stdio: ['pipe', 'pipe', 'pipe']
+					}
+				).on('close', code => {
+					fs.promises.unlink(file).catch(() => {});
+					resolve(code ?? 0);
+				}).on('error', error => {
+					output(`Command error: ${error.message}\r\n`);
+					resolve(1);
+				});
 
-		const process = child_process.spawn(
-			command,
-			args,
-			{
-				cwd,
-				env,
-				shell,
-				stdio: ['pipe', 'pipe', 'pipe']
-			}
-		);
+				child.stdout.on('data', data => output(data.toString().replaceAll('\n', '\r\n')));
+				child.stderr.on('data', data => output(data.toString()));
+			});
+		} else {
+			const child = child_process.spawn(
+				command,
+				args,
+				{
+					cwd,
+					env,
+					shell,
+					windowsHide: true,
+					stdio: ['pipe', 'pipe', 'pipe']
+				}
+			).on('close', code => 
+				resolve(code ?? 0)
+			).on('error', error => {
+				output(`Command error: ${error.message}\r\n`);
+				resolve(1);
+			});
 
-		process.stdout.on('data', (data: Buffer) => 
-			output(data.toString().replaceAll('\n', '\r\n'))
-		);
-		process.stderr.on('data', (data: Buffer) => output(data.toString()));
-		process.on('close', (code: number) => resolve(code));
-		process.on('error', (error: Error) => {
-			output(`Command error: ${error.message}\r\n`);
-			resolve(1);
-		});
+			child.stdout.on('data', data => output(data.toString().replaceAll('\n', '\r\n')));
+			child.stderr.on('data', data => output(data.toString()));
+		}
 	});
 }
 
@@ -186,7 +208,7 @@ async function checkIfTaskNeedsRun(inputs: string[], outputs: string[]): Promise
 		return true;
 	}
 }
-
+/*
 interface TaskRunner {
 	run: (output: (message: string) => void) => Promise<number>;
 }
@@ -202,21 +224,15 @@ class TaskRunnerNormal implements TaskRunner {
 class TaskRunnerDirect implements TaskRunner {
 	direct: runnableTaskDefinition;
 	name:	string;
-	constructor(task: vscode.Task, fixer?: GlobFixer) {
+	constructor(task: vscode.Task, fixer?: Patcher) {
 		this.direct = copyExecutionOptions(task, true) as any as runnableTaskDefinition;
 		if (fixer)
-			this.direct = fix(fixer, this.direct);
+			this.direct = patch(fixer, this.direct);
 		this.name	= task.name;
 	}
 	async run(output: (message: string) => void) {
 		output(`Running task: ${this.name}\r\n`);
 		return runTaskDirect(this.direct, output);
-		/*
-		this.provider.taskEmitter.fire({definition: this.definition, status: 'started'});
-		const exitCode = await runTaskDirect(this.definition as runnableTaskDefinition, this.output);
-		this.provider.taskEmitter.fire({definition: this.definition, status: 'finished', exitCode});
-		return exitCode;
-		*/
 	}
 }
 
@@ -225,19 +241,19 @@ class MakeTaskRunnerDirect implements TaskRunner {
 	name:		string;
 	needsRun:	Promise<boolean> = Promise.resolve(true);
 
-	constructor(task: vscode.Task, public dependsOn: TaskRunner[], fixer?: GlobFixer) {
+	constructor(task: vscode.Task, public dependsOn: TaskRunner[], fixer?: Patcher) {
 		const definition	= task.definition as TaskMakeDefinition;
 		const cwd			= definition.options?.cwd ?? (typeof task.scope === 'object' ? task.scope?.uri.fsPath : vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? '');
 		
 		if (definition.inputs) {
-			const inputs	= fixer ? definition.inputs.map(i => fixer.fix(i))	: definition.inputs;
-			const outputs	= fixer ? [path.resolve(cwd, fixer.fix('${file}'))]	: definition.outputs ?? [];
-			this.needsRun	= expandFilePatterns(inputs, cwd).then(inputs => checkIfTaskNeedsRun(inputs, outputs));
+			const inputs	= fixer ? definition.inputs.map(i => fixer.patch(i))	: definition.inputs;
+			const outputs	= fixer ? [path.resolve(cwd, fixer.patch('${file}'))]	: definition.outputs ?? [];
+			this.needsRun	= expandGlobs(inputs, cwd).then(inputs => checkIfTaskNeedsRun(inputs, outputs));
 		}
 
 		this.direct		= {...definition, command: definition.command};
 		if (fixer)
-			this.direct	= fix(fixer, this.direct);
+			this.direct	= patch(fixer, this.direct);
 		this.name		= task.name;
 	}
 
@@ -266,6 +282,12 @@ class MakeTaskRunnerDirect implements TaskRunner {
 		return runTaskDirect(this.direct, output);
 	}
 };
+interface TaskEvent {
+	readonly definition:	vscode.TaskDefinition;
+	readonly status:		string;
+	readonly exitCode?:		number;
+}
+*/
 
 class WrappedCustomExecution implements vscode.Pseudoterminal {
 	private writeEmitter = new vscode.EventEmitter<string>();
@@ -297,27 +319,151 @@ interface Tasks	{
 	readonly wild:		{glob: Glob, task: vscode.Task}[]
 }
 
-interface TaskEvent {
-	readonly definition:	vscode.TaskDefinition;
-	readonly status:		string;
-	readonly exitCode?:		number;
+class FilePatcher {
+	matches: Record<string, string|string[]>;
+
+	constructor(match: string, star: string) {
+		const parsed_match = path.parse(match);
+		this.matches = {
+			'file': match,
+			'fileDirname': parsed_match.dir,
+			'fileDirnameBasename': path.basename(parsed_match.dir),
+			'fileBasename': parsed_match.base,
+			'fileBasenameNoExtension': parsed_match.name,
+			'fileExtname': parsed_match.ext,
+			'*': star
+		};
+	}
+
+	add(name: string, value: string|string[]) {
+		this.matches[name] = value;
+	}
+
+	patch(input: string) {
+		return input.replace(/\${(.*?)(:\d+)?}/g, (match, cap1: string, cap2: string) => {
+			const value = this.matches[cap1];
+			if (!value)
+				return match;
+			if (cap2)
+				return value[parseInt(cap2.slice(1), 10)];
+			return typeof value === 'string' ? value : value.join(' ');
+		});
+	}
 }
 
 export class MakeTaskProvider implements vscode.TaskProvider {
-	public taskEmitter = new vscode.EventEmitter<TaskEvent>();
-	get onTask()	{ return this.taskEmitter.event; }
+//	public taskEmitter = new vscode.EventEmitter<TaskEvent>();
+//	get onTask()	{ return this.taskEmitter.event; }
 
+	providedTasks?:	Promise<vscode.Task[]>;
 	asyncTasks?:	Thenable<Tasks>;
 	tasks?:			Tasks;
 	timeout?:		NodeJS.Timeout;
 	runningTasks	= new Set<string>();
-	dependentTasks	= new Set<string>();
+	dependentTasks: Record<string, Promise<number>> = {};
 
 	constructor(private context: vscode.ExtensionContext) {
 	}
 
 	public async provideTasks(): Promise<vscode.Task[]> {
 		return [];
+		//this.providedTasks ??= this.createTasks();
+		//return this.providedTasks;
+	}
+
+	private async createTasks(): Promise<vscode.Task[]> {
+		const tasks: vscode.Task[] = [];
+		const folders = vscode.workspace.workspaceFolders ?? [];
+
+		for (const folder of folders) {
+			const cwd = folder.uri.fsPath;
+			//const candidates	= ['**/Makefile', '**/makefile', '**/GNUmakefile', '**/*.mak'];
+			const candidates	= ['**/*.mak'];
+			const makefiles		= await expandGlobs(candidates, cwd);
+			const options: ParseOptions = {
+				variables: {...getEnvironmentVariables(),
+					'<':					{origin: 'automatic', value: '${inputs:1}'},
+					'@': 					{origin: 'automatic', value: '${file}'},
+					'?': 					{origin: 'automatic', value: '${inputs:newer}'},
+					'+': 					{origin: 'automatic', value: '${inputs}'},
+					'*': 					{origin: 'automatic', value: '${*}'},
+
+					PLATFORM:				{origin: 'command line', value: 'Win32'},
+					CONFIG:					{origin: 'command line', value: 'Debug' },
+					EXPORTFOR:				{origin: 'command line', value: 'EXPORTFOR' },
+					BINDIR:					{origin: 'command line', value: 'D:\\dev\\bin'},
+					ISOCMD: 				{origin: 'command line', value: 'D:\\dev\\bin\\isocmd'},
+					SOURCE:					{origin: 'command line', value: 'source'},
+					ASSETS:					{origin: 'command line', value: 'D:\\dev\\shared\\assets-xracing'},
+					NDEV:					{origin: 'command line', value: 'NDEV'},
+					NDEV_TOOLS:				{origin: 'command line', value: 'NDEV_TOOLS'},
+					NW4R_ROOT: 				{origin: 'command line', value: "NW4R_ROOT"},
+					SCE_ORBIS_SDK_DIR:		{origin: 'command line', value: 'SCE_ORBIS_SDK_DIR'},
+					XEDK:					{origin: 'command line', value: 'XEDK'},
+					REVOLUTION_SDK_ROOT:	{origin: 'command line', value: "REVOLUTION_SDK_ROOT"},
+					CWFOLDER_RVL: 			{origin: 'command line', value: "CWFOLDER_RVL"},
+				},
+				functions: {
+					// Define your functions here
+					dir:		makeWordFunction((name: string) => name === '${file}' ? '${fileDirname}'	: path.dirname(name)),
+					notdir:		makeWordFunction((name: string) => name === '${file}' ? '${fileBasename}'	: path.basename(name)),
+					suffix:		makeWordFunction((name: string) => name === '${file}' ? '${fileExtname}'	: path.extname(name)),
+					basename:	makeWordFunction((name: string) => name === '${file}'
+						? '${fileDirname}\\${fileBasenameNoExtension}'
+						: path.format({...path.parse(name), base: '', ext: ''})
+					),
+				}
+			};
+
+			for (const m of makefiles) {
+				try {
+					const makefile	= await Makefile.load(m, options);
+
+					for (const rule of makefile.rules) {
+						const cleaned	= rule.recipe
+							.map(i => i.replace(/^[@-]+/, '').trim())
+							.filter(Boolean);
+
+						if (cleaned.length) {
+							const command	= cleaned.join(' && ');
+							const label		= `${path.relative(cwd, m)}: ${
+								rule.targets.length
+								 ? rule.targets.map(t => path.relative(cwd, path.resolve(cwd, t))).join(' ')
+								 : `rule@${rule.line}`
+							}`;
+							const definition: TaskMakeDefinition = {
+								type:		'taskmake',
+								label,
+								inputs:		rule.prerequisites.map(i => i.replace('%', '${*}')),
+								outputs: 	rule.targets.map(i => i.replace('%', '*')),
+								command,
+								options:	{ cwd: path.dirname(m) },
+								ignoreErrors: rule.recipe.some(l => /^\t-/.test(l))
+							};
+
+							const preResolved = {
+								label,
+								taskDir: 	path.dirname(m),
+								//dependsOn:	undefined
+							};
+
+							const vsTask = new vscode.Task(
+								definition as any,
+								folder,
+								label,
+								'taskmake',
+								new vscode.CustomExecution(async resolved => new TaskMakeCustomExecution({...(resolved as TaskMakeDefinition), ...preResolved}, this)),
+							);
+							tasks.push(setPresentationOptions(vsTask));
+						}
+					}
+//					break;
+				} catch (error) {
+					console.error(`Error parsing Makefile ${m}:`, error);
+				}
+			}
+		}
+		return tasks;
 	}
 
 	public resolveTask(task: vscode.Task): vscode.Task | undefined {
@@ -377,17 +523,21 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 		return true;
 	}
 
-	getDepends(inputs: string[], dependsOn: string[], cwd: string): TaskRunner[] {
+	getDepends(inputs: string[], dependsOn: string[], cwd: string): Promise<number>[] {
 		const tasks	= this.getTasks();
 
 		const getTaskByName = (name: string) => tasks.all.find(t => t.name === name);
 
-		const fixTask = (task: vscode.Task, fixer: GlobFixer) => {
-			const definition	= task.definition as TaskMakeDefinition;
+		const patchTask = (task: vscode.Task, patcher: FilePatcher) => {
+			const	definition	= task.definition as TaskMakeDefinition;
 
 			// ensure we can make all its inputs
-			if (definition.inputs && !this.checkInputs(fix(fixer, definition.inputs), cwd))
-				return;
+			if (definition.inputs) {
+				const inputs = patch(patcher, definition.inputs);
+				if (!this.checkInputs(inputs, cwd))
+					return;
+				patcher.add('inputs', inputs);
+			}
 
 			if (definition.task) {
 				const task2 = getTaskByName(definition.task);
@@ -395,9 +545,9 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 					const	definition2	= {...copyExecutionOptions(task2, false), type: 'taskmake2'};
 
 					const newTask = new vscode.Task(
-						fix(fixer, definition2),
+						patch(patcher, definition2),
 						task2.scope!,
-						fixer.fix(task2.name),
+						patcher.patch(task2.name),
 						task2.source,
 						task2.execution instanceof vscode.CustomExecution
 							? task2.execution
@@ -407,23 +557,23 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 					return setPresentationOptions(newTask);
 				}
 			} else {
-				const definition2 = fix(fixer, {...definition, outputs: ['${file}']});
-				return this.fixDependantTask(task, definition2, {label: `${fixer.fix(task.name)} (${definition2.outputs[0]})`});
+				const definition2 = patch(patcher, {...definition, outputs: ['${file}']});
+				return this.fixDependantTask(task, definition2, {label: `${patcher.patch(task.name)} (${definition2.outputs[0]})`});
 			}
 		};
 
-		const dependencies: TaskRunner[] = dependsOn
+		const dependencies: Promise<number>[] = dependsOn
 			.map(taskName => {
-				if (this.dependentTasks.has(taskName)) {
+				const d = this.dependentTasks[taskName];
+				if (d) {
 					console.log(`Skipping ${taskName} - already run`);
-					return undefined;
+					return d;
 				}
 				const task = getTaskByName(taskName);
-				this.dependentTasks.add(taskName);
-				return task;
-			})
-			.filter(Boolean)
-			.map(task => new TaskRunnerNormal(task!));
+				if (task)
+					return this.dependentTasks[taskName] = runTask(task);
+				return Promise.resolve(0);
+			});
 
 		for (const input of inputs) {
 			if (isWild(input))
@@ -434,12 +584,14 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 			
 			if (task) {
 				const label = task.name;
-				if (this.dependentTasks.has(label)) {
+				const d = this.dependentTasks[label];
+			 	if (d) {
 					console.log(`Skipping ${label} - already run`);
-					continue;
+					dependencies.push(d);
+				} else {
+					this.dependentTasks[label] = runTask(task);
+					dependencies.push(this.dependentTasks[label]);
 				}
-				this.dependentTasks.add(label);
-				dependencies.push(new TaskRunnerNormal(task));
 
 			} else {
 				const resolved = path.resolve(cwd, normalized);
@@ -447,13 +599,13 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 
 				for (const {glob, task} of tasks.wild) {
 					if (glob.test(normalized)) {
-						dep = fixTask(task, fileFixer(resolved).add('${*}', glob.star(normalized)));
+						dep = patchTask(task, new FilePatcher(resolved, glob.star(normalized)));
 						if (dep)
 							break;
 					}
 				}
 				if (dep) {
-					dependencies.push(new TaskRunnerNormal(dep));
+					dependencies.push(runTask(dep));
 				} else if (!fs.existsSync(resolved)) {
 					console.log(`can't make ${resolved}`);
 				}
@@ -462,13 +614,13 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 
 		return dependencies;
 	}
-	
+	/*
 	getDependsDirect(inputs: string[], dependsOn: string[], cwd: string): TaskRunner[] {
 		const tasks	= this.getTasks();
 
 		const getTaskByName = (name: string) => tasks.all.find(t => t.name === name);
 
-		const fixTask = (task: vscode.Task, fixer: GlobFixer) => {
+		const fixTask = (task: vscode.Task, fixer: Patcher) => {
 			const definition	= task.definition as TaskMakeDefinition;
 
 			if (definition.task) {
@@ -478,7 +630,7 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 
 			} else {
 				return new MakeTaskRunnerDirect(task,
-					this.getDependsDirect(fix(fixer, definition.inputs ?? []), definition.dependsOn ?? [], cwd),
+					this.getDependsDirect(patch(fixer, definition.inputs ?? []), definition.dependsOn ?? [], cwd),
 					fixer
 				);
 			}
@@ -509,7 +661,7 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 				
 				for (const {glob, task} of tasks.wild) {
 					if (glob.test(normalized)) {
-						dep = fixTask(task, fileFixer(resolved).add('${*}', glob.star(normalized)));
+						dep = fixTask(task, new FilePatcher(resolved, glob.star(normalized)));
 						if (dep)
 							break;
 					}
@@ -524,7 +676,7 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 
 		return dependencies;
 	}
-
+*/
 	refresh() {
 		clearTimeout(this.timeout);
 		this.asyncTasks = undefined;
@@ -566,8 +718,8 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 		return this.getTasks().all.find(t => t.name === name);
 	}
 
-	getBuilder(input: string) {
-		const tasks			= this.getTasks();
+	async getBuilder(input: string, cwd: string) {
+		const tasks			= await this.getTasksAsync();
 		const normalized	= path.normalize(input);
 		const task			= tasks.byOutput[normalized];
 
@@ -575,8 +727,18 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 			return task;
 
 		for (const {glob, task} of tasks.wild) {
-			if (glob.test(normalized))
+			if (glob.test(normalized)) {
+				const definition	= task.definition as TaskMakeDefinition;
+				if (definition.inputs) {
+					// ensure we can make all its inputs
+					const resolved	= path.resolve(cwd, normalized);
+					const fixer		= new FilePatcher(resolved, glob.star(normalized));
+					if (!this.checkInputs(patch(fixer, definition.inputs), cwd))
+						continue;
+				}
+
 				return task;
+			}
 		}
 	}
 
@@ -592,8 +754,10 @@ export class MakeTaskProvider implements vscode.TaskProvider {
 	}
 	notRunning(taskId: string) {
 		this.runningTasks.delete(taskId);
-		if (this.runningTasks.size === 0)
-			this.dependentTasks.clear();
+		if (this.runningTasks.size === 0) {
+			for (const i in this.dependentTasks)
+				delete this.dependentTasks[i];
+		}
 	}
 }
 
@@ -635,7 +799,7 @@ class TaskMakeCustomExecution implements vscode.Pseudoterminal {
 
 			// 1. Check if task needs to run based on timestamps
 
-			const inputs	= await expandFilePatterns(this.definition.inputs ?? [], taskDir);
+			const inputs	= await expandGlobs(this.definition.inputs ?? [], taskDir);
 			const outputs	= (this.definition.outputs ?? []).map(file => path.resolve(taskDir, file));
 
 			const needsRun	= await checkIfTaskNeedsRun(inputs, outputs);
@@ -650,7 +814,7 @@ class TaskMakeCustomExecution implements vscode.Pseudoterminal {
 				const dependencies = this.provider.getDepends(this.definition.inputs ?? [], this.definition.dependsOn ?? [], taskDir);
 
 				await Promise.all(dependencies.map(async task => {
-					const exitCode = await task.run(this.output);
+					const exitCode = await task;
 					if (exitCode)
 						throw exitCode;
 				}));
@@ -663,7 +827,7 @@ class TaskMakeCustomExecution implements vscode.Pseudoterminal {
 
 			// 3. Execute the main command
 
-			this.output(`Task '${taskId}': Executing: ${this.definition.task ?? [this.definition.command, ...this.definition.args ?? []].join(' ')}\r\n`);
+			this.output(`Task '${taskId}': Executing: ${this.definition.task ?? [...this.definition.command, ...this.definition.args ?? []].join(' ')}\r\n`);
 			const exitCode = await this.executeCommand();
 			this.output(`Command exited with code ${exitCode}\r\n`);
 
@@ -688,7 +852,15 @@ class TaskMakeCustomExecution implements vscode.Pseudoterminal {
 			return runTask(task);
 
 		} else {
-			return runTaskDirect(this.definition as runnableTaskDefinition, this.output);
+			return runTaskDirect(
+				{
+					process: this.definition.process,
+					command: Array.isArray(this.definition.command) ? this.definition.command.join(' && ') : this.definition.command,
+					args: this.definition.args,
+					options: this.definition.options,
+				},
+				//this.definition as runnableTaskDefinition,
+				this.output);
 
 		}
 	}
